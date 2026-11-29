@@ -272,10 +272,16 @@ def _search_description(deferred_count: int, listing: Optional[str], listing_for
 
 
 def bridge_tool_schemas(deferred_count: int, listing: Optional[str] = None,
-                        listing_form: str = "", connections_granted: bool = False) -> list[dict[str, Any]]:
+                        listing_form: str = "", connections_granted: bool = False,
+                        require_object_properties: bool = False) -> list[dict[str, Any]]:
     """Bridge tool schemas injected in place of deferred tools; kept short — every byte is paid
     every turn. ``listing`` is embedded in the tool_search description; per-tool forms say
-    "skip search when you see the exact name", "groups" says search is mandatory."""
+    "skip search when you see the exact name", "groups" says search is mandatory.
+    ``require_object_properties``: Perplexity rejects object schemas that omit ``properties``,
+    so those requests keep ``properties: {}`` on the free-form ``tool_call.arguments`` field.
+    Every other provider must omit it: models behind openai-compatible proxies (GLM/mimo at
+    least) read an empty-properties object as "must be empty" and emit ``{}`` for every
+    nested deferred-call argument (mac-ai-gateway finding, 2026-11-29)."""
     return [
         _bridge_schema(
             TOOL_SEARCH_NAME,
@@ -319,11 +325,16 @@ def bridge_tool_schemas(deferred_count: int, listing: Optional[str] = None,
                         "type": "object",
                         "properties": {
                             "name": {"type": "string", "description": "Exact tool name to invoke."},
-                            "arguments": {
-                                "type": "object",
-                                "properties": {},
-                                "description": "Arguments matching the tool schema.",
-                            },
+                            # Bare object (no "properties" key) by default: an empty-properties
+                            # object makes some openai-compatible models emit {} for every
+                            # nested call. Providers that cannot parse a properties-less object
+                            # (Perplexity) get the empty map re-added via require_object_properties.
+                            **({"arguments": {"type": "object", "properties": {},
+                                              "description": "Arguments matching the tool schema."}}
+                               if require_object_properties else
+                               {"arguments": {"type": "object",
+                                              "description": "Arguments matching the tool schema, "
+                                                             "e.g. {\"action\": \"list\"}"}}),
                         },
                         "required": ["name", "arguments"],
                     },
@@ -349,7 +360,8 @@ class AssemblyResult:
 
 
 def assemble_tool_defs(tool_defs: list[dict[str, Any]], *, context_length: Optional[int] = None,
-                       config: Optional[ToolSearchConfig] = None) -> AssemblyResult:
+                       config: Optional[ToolSearchConfig] = None,
+                       require_object_properties: bool = False) -> AssemblyResult:
     """Tool-defs the model should see: passthrough when inactive, else deferrable tools
     replaced by the three bridge tools. Idempotent — existing bridge tools are stripped first."""
     config = config or load_config()
@@ -359,8 +371,10 @@ def assemble_tool_defs(tool_defs: list[dict[str, Any]], *, context_length: Optio
     connections_granted = connections_in_scope(incoming)
     if not deferrable:
         if should_activate(config, 0, context_length, connections_granted=connections_granted):
-            return AssemblyResult(tool_defs=incoming + bridge_tool_schemas(0, connections_granted=connections_granted),
-                                  activated=True, tier=2)
+            return AssemblyResult(tool_defs=incoming + bridge_tool_schemas(
+                0, connections_granted=connections_granted,
+                require_object_properties=require_object_properties),
+                activated=True, tier=2)
         return AssemblyResult(tool_defs=incoming, activated=False)
     deferrable_tokens = estimate_tokens_from_schemas(deferrable)
     if not should_activate(config, deferrable_tokens, context_length):
@@ -374,7 +388,8 @@ def assemble_tool_defs(tool_defs: list[dict[str, Any]], *, context_length: Optio
         listing, listing_form = build_catalog_listing_with_form(
             deferrable, max_tokens=listing_budget)
     bridge = bridge_tool_schemas(len(deferrable), listing=listing, listing_form=listing_form,
-                                 connections_granted=connections_granted)
+                                 connections_granted=connections_granted,
+                                 require_object_properties=require_object_properties)
     tier = 1 if listing_form in ("full", "names", "mixed") else 2
     logger.info(
         "tool_search activated (tier %d): %d core/visible tools kept, %d deferred "

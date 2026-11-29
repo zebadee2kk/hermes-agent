@@ -550,7 +550,9 @@ def _compute_tool_definitions(enabled_toolsets: Optional[list[str]] = None, disa
         from tools.tool_search import assemble_tool_defs, load_config as _load_ts_config
         ts_cfg = _load_ts_config()
         if not skip_tool_search_assembly and ts_cfg.enabled != "off":
-            assembly = assemble_tool_defs(filtered_tools, context_length=_resolve_active_context_length(), config=ts_cfg)
+            assembly = assemble_tool_defs(
+                filtered_tools, context_length=_resolve_active_context_length(), config=ts_cfg,
+                require_object_properties=_provider_requires_object_properties())
             if assembly.activated and not quiet_mode:
                 print(f"🔎 Tool Search (tier {assembly.tier}): {assembly.deferred_count} "
                       f"MCP/plugin tools deferred (~{assembly.deferred_tokens} tokens) behind "
@@ -564,6 +566,26 @@ def _compute_tool_definitions(enabled_toolsets: Optional[list[str]] = None, disa
     # A hosted scope runs only its allowlist (the tool_search bridge included): advertising the
     # rest would only earn refusals.
     return [tool for tool in filtered_tools if hosted_tool_refusal(tool["function"]["name"]) is None]
+
+
+def _provider_requires_object_properties() -> bool:
+    """True when the active provider cannot parse a properties-less object schema.
+
+    Perplexity rejects tool parameters of ``{"type": "object"}`` without a
+    ``properties`` key, so the tool_search bridge must keep ``properties: {}`` on
+    its free-form ``tool_call.arguments`` field for that provider. Every other
+    provider omits it: an empty-properties object makes some openai-compatible
+    backends (GLM/mimo behind mac-ai-server, observed 2026-11-29) emit ``{}``
+    for every nested deferred-call argument. Unresolvable provider degrades to
+    False (omit) — that is the safe default for the openai-compatible majority.
+    """
+    try:
+        _, model_cfg = _active_model_config()
+    except Exception:  # pragma: no cover — never break tool loading
+        return False
+    provider = str(model_cfg.get("provider") or "").strip().lower()
+    base_url = str(model_cfg.get("base_url") or "").strip().lower()
+    return "perplexity" in provider or "perplexity" in base_url
 
 
 def _active_model_config() -> tuple[str, dict[str, Any]]:

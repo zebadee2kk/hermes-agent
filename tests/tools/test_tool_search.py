@@ -314,11 +314,32 @@ class TestRelevanceFloor:
 
 
 class TestAssembly:
-    def test_tool_call_arguments_schema_has_permissive_properties(self):
-        """Perplexity rejects object schemas that omit ``properties``."""
+    def test_tool_call_arguments_schema_omits_properties_by_default(self):
+        """Default (openai-compatible) providers: no ``properties`` key.
+
+        An empty-properties object makes some openai-compatible backends (GLM/mimo
+        behind mac-ai-server, observed 2026-11-29) read the field as "must be empty"
+        and emit ``{}`` for every nested deferred-call argument.
+        """
         from tools.tool_search import bridge_tool_schemas
 
         schemas = bridge_tool_schemas(deferred_count=1)
+        tool_call = next(
+            schema for schema in schemas
+            if schema["function"]["name"] == "tool_call"
+        )
+        call_item = tool_call["function"]["parameters"]["properties"]["calls"]["items"]
+        arguments = call_item["properties"]["arguments"]
+
+        assert arguments["type"] == "object"
+        assert "properties" not in arguments
+        assert arguments.get("additionalProperties", True) is True
+
+    def test_tool_call_arguments_schema_keeps_properties_when_provider_requires(self):
+        """Perplexity rejects object schemas that omit ``properties``."""
+        from tools.tool_search import bridge_tool_schemas
+
+        schemas = bridge_tool_schemas(deferred_count=1, require_object_properties=True)
         tool_call = next(
             schema for schema in schemas
             if schema["function"]["name"] == "tool_call"
