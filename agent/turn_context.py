@@ -724,6 +724,9 @@ def _reset_per_turn_agent_state(agent: Any) -> None:
         scrubber = getattr(agent, name, None)
         if scrubber is not None:
             scrubber.reset()
+    # A fresh handoff gate: a hold the last turn carried but never continued must not leak in (#1559).
+    if (gate := getattr(agent, "_handoff_stream_gate", None)) is not None:
+        agent._handoff_stream_gate = type(gate)()
 
 
 def _stage_turn_user_message(

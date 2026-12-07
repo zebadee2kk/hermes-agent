@@ -9,6 +9,7 @@ import threading
 from typing import Any, Dict, List
 
 from agent.memory_context import fence_recalled_context
+from agent.reply_handoff_guard import HandoffStreamGate
 from session_rules.turns import sanitize_context, flatten_message_text
 from agent.history_commentary import COMMENTARY_WITHHELD, commentary_items, visible_commentary
 
@@ -116,9 +117,13 @@ class StreamDeliveryMixin:
         # Next stream re-reads plugins.stream_reasoning_deltas (config edits land per request).
         self._stream_reasoning_hooks_enabled = None
 
-        def deliver(tail: str) -> None:
+        gate = getattr(self, "_handoff_stream_gate", None)
+
+        def deliver(tail: str, *, gated: bool = True) -> None:
             # Recorded only once shown (as ``_fire_stream_delta``): a held tail must not become an
             # interrupted turn's untransformed partial final.
+            if tail and gated and gate is not None:
+                tail = gate.feed(tail)  # the previous response's tail is still its gate's (#1559)
             if tail and self._deliver_to_stream_callbacks(tail):
                 self._record_streamed_assistant_text(tail)
 
@@ -136,7 +141,36 @@ class StreamDeliveryMixin:
             deliver(ctx_scrubber.feed(think_tail) if think_tail and ctx_scrubber is not None else think_tail)
         if ctx_scrubber is not None:
             deliver(ctx_scrubber.flush())
+        if gate is not None and gate.carrying:
+            gate.continue_response()  # a length continuation: the cut-off reply's hold carries on
+        else:
+            if gate is not None:
+                deliver(gate.end_of_response(), gated=False)
+            self._handoff_stream_gate = HandoffStreamGate()
         self._current_streamed_assistant_text = ""
+
+    def _carry_handoff_stream_hold(self) -> None:
+        """A text reply was cut off and its continuation is requested next (#1559): the stitched
+        reply is checked as a whole, so the gate keeps holding across that request."""
+        gate = getattr(self, "_handoff_stream_gate", None)
+        if gate is not None:
+            gate.carry()
+
+    def _settle_handoff_stream_hold(self, *, accepted: bool) -> None:
+        """``finish_text_response``'s verdict on a reply the handoff gate may be holding (#1559):
+        accepted, the held text goes out now (callbacks, hook, record); refused, it is dropped."""
+        gate = getattr(self, "_handoff_stream_gate", None)
+        if gate is None:
+            return
+        if not accepted:
+            gate.drop()
+            return
+        held = gate.release()
+        if held and not self._stream_writer_superseded():
+            delivered = self._deliver_to_stream_callbacks(held)
+            self._enqueue_stream_hook("on_stream_delta", delta=held, kind="text")
+            if delivered:
+                self._record_streamed_assistant_text(held)
 
     @property
     def _current_streamed_assistant_text(self) -> str:
@@ -387,8 +421,14 @@ class StreamDeliveryMixin:
             text = scrubber.feed(text) if scrubber is not None else sanitize_context(text)
             # Only strip leading newlines on the first delta — mid-stream "\n" is legitimate markdown.
             # Check the parts list, not the joined property (joining per token copies the whole reply).
-            if not prepended_break and not getattr(self, "_streamed_assistant_text_parts", None):
+            gate = getattr(self, "_handoff_stream_gate", None)
+            # Text the handoff gate holds was not recorded yet, but it is not the first delta.
+            if (not prepended_break and not getattr(self, "_streamed_assistant_text_parts", None)
+                    and not (gate is not None and gate.holding)):
                 text = text.lstrip("\n")
+            if gate is not None:
+                # Held while it could still open a compaction handoff (#1559); hook and record too.
+                text = gate.feed(text)
         if not text:
             return
         delivered = self._deliver_to_stream_callbacks(text)

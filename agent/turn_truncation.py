@@ -88,7 +88,11 @@ def collapse_continuation_trail(
     partial = agent._strip_think_blocks(
         _join_truncated_parts(join_parts)
     ).strip()
-    if partial and getattr(agent, "_hold_stream", False) is True:
+    # Classified raw, before any held transform can move the opener or the row is appended: a
+    # handoff becomes the short message here, for every caller (hermes-mgmt #1559).
+    if (refused := _refuse_handoff_partial(agent, None, partial)) != partial:
+        partial = refused
+    elif partial and getattr(agent, "_hold_stream", False) is True:
         # A held turn showed none of these fragments: the stitched text reaches the user and the
         # stored row only through the turn's transform snapshot (fail closed: the withheld notice).
         from agent.turn_finalizer import apply_llm_output_transform
@@ -310,6 +314,28 @@ def _content_filter_fallback(st: _Trunc, _retry: TurnRetryState) -> Optional[Tru
     return None
 
 
+def _refuse_handoff_partial(agent: Any, messages: Any, partial: str) -> str:
+    """A stitched partial that is a compaction handoff (hermes-mgmt #1559) is replaced by the short
+    plain message, in the kept row (when ``messages`` is given) and the returned text; no retry (the
+    window or ceiling is spent)."""
+    from agent.reply_handoff_guard import REFUSED_REPLY_FALLBACK, handoff_reply_kind
+
+    kind = handoff_reply_kind(partial) if partial else None
+    if kind is None:
+        return partial
+    logger.warning(
+        "Refused a compaction-handoff-shaped partial reply (%s, %d chars) session=%s — replying with the "
+        "short failure message", kind, len(partial), getattr(agent, "session_id", None) or "none",
+    )
+    settle = getattr(agent, "_settle_handoff_stream_hold", None)
+    if callable(settle):
+        settle(accepted=False)
+    agent._current_streamed_assistant_text = ""
+    if messages and isinstance(messages[-1], dict) and messages[-1].get("content") == partial:
+        messages[-1]["content"] = REFUSED_REPLY_FALLBACK
+    return REFUSED_REPLY_FALLBACK
+
+
 def _continue_text(st: _Trunc, _retry: TurnRetryState, assistant_message: Any) -> TruncationVerdict:
     """Text truncation (no tool calls): append the fragment + a continuation nudge (up to
     4), then the ceiling exit that drops the fragment trail and keeps the stitched partial.
@@ -348,6 +374,9 @@ def _continue_text(st: _Trunc, _retry: TurnRetryState, assistant_message: Any) -
             "_length_continuation_nudge": True,
         })
         agent._session_messages = messages
+        carry_hold = getattr(agent, "_carry_handoff_stream_hold", None)
+        if callable(carry_hold):
+            carry_hold()  # the stitched reply is checked whole at finish time (hermes-mgmt #1559)
         _retry.restart_with_length_continuation = True
         return st.done("break")
 

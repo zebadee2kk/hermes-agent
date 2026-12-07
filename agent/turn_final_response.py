@@ -14,6 +14,7 @@ from typing import Any, Callable, Dict, Optional
 from agent.message_metadata import append_message
 from agent.reasoning_promotion import answer_in_reasoning_capability
 from agent.repetition_guard import STOP_PATH_MIN_CHARS, is_runaway_repetition
+from agent.reply_handoff_guard import REFUSED_REPLY_FALLBACK, handoff_reply_kind
 from agent.stream_delivery import publish_held_final_row
 from agent.turn_failure_copy import stamp_failure
 from agent.turn_empty_response import (
@@ -86,6 +87,93 @@ def _recover_marker_reply(
     result.final_response = take_housekeeping_reply_line(agent)
     result._turn_exit_reason = "fallback_prior_turn_content"
     logger.info("Silence marker after a written reply: using that reply as the final response")
+    return result
+
+
+# Reasoning/codex carriers dropped from the refusal row: a promoted reply lives there too.
+_REFUSED_ROW_DROP_KEYS = (
+    "api_content", "reasoning", "reasoning_content", "reasoning_details", "codex_reasoning_items",
+    "codex_message_items",
+)
+
+
+def _refuse_handoff_reply(
+    agent: Any, final_response: Any, verdict: Callable[[str], FinalResponseVerdict], *,
+    assistant_message: Any, response: Any, finish_reason: Any, messages: Any,
+    conversation_history: Any, api_call_count: Any, truncated_parts: Any,
+) -> Optional[FinalResponseVerdict]:
+    """Refuse a final reply laid out as a compaction handoff (#1559), before anything appends,
+    emits or flushes it. The reply is checked as it would be stitched, so a handoff split across
+    ``finish_reason=length`` continuations is caught whole. First time this turn: drop the
+    continuation trail and re-send the original request. Again, or with no budget left: end the
+    turn on a short plain message instead. Never logs the text. None for an ordinary reply, whose
+    stream hold (if any) is released here."""
+    candidate = final_response or ""
+    if truncated_parts:
+        from agent.conversation_loop import _join_truncated_parts
+
+        candidate = _join_truncated_parts([*truncated_parts, (candidate, False)])
+    kind = handoff_reply_kind(agent._strip_think_blocks(candidate))
+    settle = getattr(agent, "_settle_handoff_stream_hold", None)
+    if kind is None:
+        if callable(settle):
+            settle(accepted=True)
+        return None
+    if callable(settle):
+        settle(accepted=False)
+    # The cut-off pieces of a refused reply are part of it: never kept, replayed or stitched again.
+    messages[:] = [
+        m for m in messages
+        if not (isinstance(m, dict) and (m.get("_length_continuation_fragment") or m.get("_length_continuation_nudge")))
+    ]
+    agent._session_messages = messages
+    # Once per turn: the turn id, or the transcript list when a caller sets none.
+    turn_key = getattr(agent, "_current_turn_id", "") or id(messages)
+    prior = getattr(agent, "_handoff_reply_refusals", None)
+    refusals = prior[1] if isinstance(prior, tuple) and prior[0] == turn_key else 0
+    agent._handoff_reply_refusals = (turn_key, refusals + 1)
+    budget = getattr(agent, "iteration_budget", None)
+    can_retry = refusals == 0 and (
+        (api_call_count < agent.max_iterations and getattr(budget, "remaining", 1) > 0)
+        or bool(getattr(agent, "_budget_grace_call", False))
+    )
+    logger.warning(
+        "Refused a compaction-handoff-shaped final reply (%s, %d chars) session=%s generation=%s "
+        "request=%s model=%s provider=%s — %s",
+        kind, len(candidate), getattr(agent, "session_id", None) or "none",
+        getattr(response, "id", None) or "none", getattr(agent, "_current_api_request_id", None) or "none",
+        agent.model, agent.provider,
+        "retrying the call once" if can_retry else "replying with the short failure message",
+    )
+    if can_retry:
+        result = verdict("continue")
+        result.final_response = None
+        result.truncated_response_parts, result.length_continue_retries = [], 0
+        return result
+
+    final_msg = agent._build_assistant_message(assistant_message, finish_reason)
+    for key in _REFUSED_ROW_DROP_KEYS:
+        final_msg.pop(key, None)
+    final_msg["content"] = REFUSED_REPLY_FALLBACK
+    while (
+        messages
+        and isinstance(messages[-1], dict)
+        and any(messages[-1].get(flag) for flag in _EPHEMERAL_SCAFFOLDING_FLAGS)
+    ):
+        messages.pop()
+    publish_held_final_row(agent, final_msg, REFUSED_REPLY_FALLBACK, False)
+    append_message(messages, final_msg)
+    try:
+        agent._flush_messages_to_session_db(messages, conversation_history)
+    except Exception:
+        logger.warning(
+            "final text-turn flush failed (session=%s) — reply is not yet durable; relying on "
+            "finalize_turn retry", getattr(agent, "session_id", None) or "none", exc_info=True,
+        )
+    result = verdict("break")
+    result.final_response = REFUSED_REPLY_FALLBACK
+    result.truncated_response_parts, result.length_continue_retries = [], 0
+    result._turn_exit_reason = "handoff_reply_refused"
     return result
 
 
@@ -199,6 +287,14 @@ def finish_text_response(
     if marker_verdict := _recover_marker_reply(
             agent, final_response, _verdict, truncated_parts=truncated_response_parts, promoted=_promoted):
         return marker_verdict
+
+    # A reply laid out as a compaction handoff is never kept, emitted or saved (#1559). Checked
+    # before the continuation guards below, which append and emit the row they continue from.
+    if handoff_verdict := _refuse_handoff_reply(
+            agent, final_response, _verdict, assistant_message=assistant_message, response=response,
+            finish_reason=finish_reason, messages=messages, conversation_history=conversation_history,
+            api_call_count=api_call_count, truncated_parts=truncated_response_parts):
+        return handoff_verdict
 
     # Defensive: repair malformed role-alternation before API call. Catches cases where the history got
     # wedged into a ``tool → user`` or ``user → user`` tail (e.g. after empty- response scaffolding was

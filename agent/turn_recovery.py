@@ -828,10 +828,14 @@ def settle_delivered_partial(agent: Any, messages: Any, current_turn_user_idx: A
     mid-stream death + continuation + pre-stream error the live accumulator is empty and the
     fragment rows (now collapsed into one assistant row) are the only record.
     """
+    from agent.reply_handoff_guard import REFUSED_REPLY_FALLBACK
     from agent.turn_truncation import collapse_continuation_trail
     collapsed = collapse_continuation_trail(
         agent, messages, current_turn_user_idx, finish_reason="error",
     )
+    # The collapse refused a compaction handoff (hermes-mgmt #1559): the short message, never the stream's text.
+    if collapsed == REFUSED_REPLY_FALLBACK:
+        return collapsed
     live = getattr(agent, "_current_streamed_assistant_text", "")
     if isinstance(live, str) and live.strip():
         from agent.agent_runtime_helpers import strip_think_blocks
