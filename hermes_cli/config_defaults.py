@@ -585,6 +585,12 @@ DEFAULT_CONFIG = {
         # (~3x fewer retained tokens; a few extra summarizer calls at the boundary). "legacy" =
         # 0.20×threshold verbatim tail (100-240K tokens on big windows).
         "tail_mode": "lean",
+        # summary_output_cap_tokens: output cap the summary route enforces when Hermes sends no
+        # max_tokens (the router's compression contract: 12000). summary_reasoning_headroom: share
+        # of that cap hidden reasoning may use. The summary's "Target ~N" is sized to
+        # cap * (1 - headroom), and the previous handoff in an iterative update is bounded to fit.
+        "summary_output_cap_tokens": 12000,
+        "summary_reasoning_headroom": 0.5,
         # protect_last_n: minimum recent messages kept uncompressed, honoured up to a small count
         # floor; the verbatim tail is otherwise token-bounded and never above 20% of the window.
         "protect_last_n": 20,

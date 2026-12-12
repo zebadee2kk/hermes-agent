@@ -81,7 +81,9 @@ def test_authoritative_task_strips_only_destination_fields():
     assert resolved == ("openrouter", "main-model", None, "main-key", None)
 
 
-def test_truncated_aux_summary_retries_on_complete_main_route():
+def test_failed_aux_summary_retries_on_complete_main_route():
+    """A transport failure on the aux route retries on the complete main route. (A length stop no
+    longer does: it retries on the same route at a smaller target, hermes-mgmt #1578.)"""
     with patch("agent.context_compressor.get_model_context_length", return_value=100_000):
         compressor = ContextCompressor(
             model="main-model",
@@ -100,7 +102,7 @@ def test_truncated_aux_summary_retries_on_complete_main_route():
         route_info = kwargs.get("route_info")
         if isinstance(route_info, dict):
             route_info.update(provider="google", model="aux-model")
-        return _response("partial summary", finish_reason="length")
+        raise ConnectionError("aux route unreachable")
 
     with patch("agent.context_compressor.call_llm", side_effect=fake_call_llm):
         result = compressor._generate_summary(_messages())

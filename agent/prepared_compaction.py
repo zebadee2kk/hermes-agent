@@ -73,6 +73,8 @@ _SUMMARY_CALL_TELEMETRY = (
     "aux_call_duration_ms", "queue_wait_ms", "prompt_build_ms", "time_to_first_progress_ms", "summary_generation_ms",
     "summary_input_chars", "summary_input_sampled_chars", "summary_input_omitted_chars", "summary_input_record_count",
     "summary_input_sampled_record_count", "summary_input_elided_record_count", "fallback_used", "failure_class",
+    "summary_visible_budget", "summary_target_tokens", "summary_prior_chars", "summary_prior_sent_chars",
+    "summary_shrink_retry",
 )
 
 # Per message: (structure, durable uid or None, text digest).

@@ -52,6 +52,10 @@ class CompressionTelemetryMixin:
             "summary_input_chars": None, "summary_input_sampled_chars": None, "summary_input_omitted_chars": None,
             "summary_input_record_count": None, "summary_input_sampled_record_count": None,
             "summary_input_elided_record_count": None,
+            # #1578 output plan: visible budget, the prompt's Target ~N, prior handoff size before/after
+            # bounding, and whether a length stop took the one same-route shrunken retry.
+            "summary_visible_budget": None, "summary_target_tokens": None, "summary_prior_chars": None,
+            "summary_prior_sent_chars": None, "summary_shrink_retry": False,
             # Candidate effect is captured by the compressor, then replaced with the exact committed shape.
             "method": "none", "items_dropped": 0, "messages_before": None, "messages_after": None,
             "tokens_before": None, "tokens_after": None, "tokens_reclaimed": None, "token_count_method": None,

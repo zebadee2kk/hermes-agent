@@ -116,9 +116,9 @@ class TestGenerateSummaryTruncationGuard:
         # The partial text must never be stored for iterative updates.
         assert c._previous_summary is None or "cut o" not in (c._previous_summary or "")
 
-    def test_length_stop_falls_back_to_main_model_once(self):
-        """With a distinct aux summary model, a length stop retries once on
-        the main model (which may have a larger output budget) and succeeds."""
+    def test_length_stop_retries_once_on_the_same_route(self):
+        """With a distinct aux summary model, a length stop retries once on the SAME route at a
+        smaller target and succeeds; the main model is not used or pinned (hermes-mgmt #1578)."""
         with patch("agent.context_compressor.get_model_context_length", return_value=100000):
             c = ContextCompressor(
                 model="main-model",
@@ -126,7 +126,7 @@ class TestGenerateSummaryTruncationGuard:
                 quiet_mode=True,
             )
         truncated = _mock_response("partial...", "length")
-        ok = _mock_response("full summary via main model", "stop")
+        ok = _mock_response("full summary via the same route", "stop")
         with patch(
             "agent.context_compressor.call_llm",
             side_effect=[truncated, ok],
@@ -134,14 +134,17 @@ class TestGenerateSummaryTruncationGuard:
             result = c._generate_summary(_msgs(2))
 
         assert mock_call.call_count == 2
+        assert [call.kwargs.get("model") for call in mock_call.call_args_list] == ["small-aux-model"] * 2
         assert result is not None
-        assert "full summary via main model" in result
+        assert "full summary via the same route" in result
         assert c._last_summary_truncated_failure is False
+        assert getattr(c, "_summary_model_fallen_back", False) is False
 
     def test_repeated_truncation_escalates_cooldown_across_turns(self):
         """#69637: a later turn (e.g. an async delegation completion arriving after the cooldown lapsed)
         must not re-arm a fresh flat 30s attempt. Consecutive length-stopped summaries walk the durable
-        60s -> 300s -> 900s ladder, one LLM call per turn, and the transcript is preserved every time."""
+        60s -> 300s -> 900s ladder, two LLM calls per turn (the call and its one same-route shrunken
+        retry, hermes-mgmt #1578), and the transcript is preserved every time."""
         with patch("agent.context_compressor.get_model_context_length", return_value=100000):
             c = ContextCompressor(model="test", quiet_mode=True, protect_first_n=2, protect_last_n=2)
         clock = [1000.0]
@@ -157,7 +160,7 @@ class TestGenerateSummaryTruncationGuard:
                 recorded.append(round(cooldown))
                 clock[0] += cooldown + 1  # the next turn arrives right after the cooldown lapses
         assert recorded == [60, 300, 900, 900]
-        assert call.call_count == 4
+        assert call.call_count == 8
         # Truncation keeps its own streak: the timeout ladder (which arms the deterministic stall
         # fallback via _prior_timeout_failures) is untouched.
         assert c._consecutive_timeout_failures == 0

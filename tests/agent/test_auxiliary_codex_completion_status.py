@@ -62,7 +62,8 @@ def test_compressor_rejects_actual_adapter_partial_summary(monkeypatch):
     original = [dict(message) for message in messages]
     result = compressor.compress(messages, current_tokens=999999, force=True)
 
-    assert calls == [None]
+    # A length stop gets one same-route shrunken retry (hermes-mgmt #1578); both are partial here.
+    assert calls == [None, None]
     assert result == original and messages == original
     assert compressor._previous_summary is None
     assert compressor._last_summary_truncated_failure is True
